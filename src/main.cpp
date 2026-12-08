@@ -8,16 +8,24 @@ const char *ssid = "ESP-DRONE_F09E9E21DB55";
 const char *password = "12345678";
 const IPAddress apIP(192, 168, 43, 42);
 
-// UDP settings
+// UDP settings (Core 0)
 const int udpPort = 2390;
 WiFiUDP udp;
 byte udpBuffer[31];
-
-// Control variables
-float Input_Pitch = 0, Input_Roll = 0, Input_Yaw = 0;
-uint16_t thrust = 0;
 unsigned long lastPacketTime = 0;
 const unsigned long disconnectionTimeout = 800;
+
+// Shared control data (written by Core 0, read by Core 1)
+portMUX_TYPE inputMux = portMUX_INITIALIZER_UNLOCKED;
+float sharedRoll = 0, sharedPitch = 0, sharedYaw = 0;
+uint16_t sharedThrust = 0;
+bool sharedConnected = false;
+
+// Core 1 control variables (ready for IMU, sensor fusion, PID, and flight logic)
+float Input_Roll = 0, Input_Pitch = 0, Input_Yaw = 0;
+uint16_t thrust = 0;
+bool linkConnected = false;
+unsigned long lastPrintTime = 0;
 
 // setpoint_t structure
 typedef struct {
@@ -33,13 +41,31 @@ enum metaCommand_e {
   nMetaCommands,
 };
 
+void setSharedInputs(float roll, float pitch, float yaw, uint16_t throttle, bool connected) {
+  portENTER_CRITICAL(&inputMux);
+  sharedRoll = roll;
+  sharedPitch = pitch;
+  sharedYaw = yaw;
+  sharedThrust = throttle;
+  sharedConnected = connected;
+  portEXIT_CRITICAL(&inputMux);
+}
+
+// Call this on Core 1 to safely read the latest wireless inputs
+void getControlInputs(float &roll, float &pitch, float &yaw, uint16_t &throttle, bool &connected) {
+  portENTER_CRITICAL(&inputMux);
+  roll = sharedRoll;
+  pitch = sharedPitch;
+  yaw = sharedYaw;
+  throttle = sharedThrust;
+  connected = sharedConnected;
+  portEXIT_CRITICAL(&inputMux);
+}
+
 // decoder function
 void notifySetpointsStopDecoder(const void *data, size_t datalen) {
   Serial.println("Stop command received");
-  Input_Roll = 0;
-  Input_Pitch = 0;
-  Input_Yaw = 0;
-  thrust = 0;
+  setSharedInputs(0, 0, 0, 0, false);
 }
 
 // meta command decoder array
@@ -85,21 +111,8 @@ void processUdpData() {
       setpoint_t setpoint;
       crtpCommanderGenericDecodeSetpoint(&setpoint, &udpBuffer[1]);
 
-      Input_Roll = setpoint.roll;
-      Input_Pitch = setpoint.pitch;
-      Input_Yaw = setpoint.yaw;
-      thrust = setpoint.thrust;
-
+      setSharedInputs(setpoint.roll, setpoint.pitch, setpoint.yaw, setpoint.thrust, true);
       lastPacketTime = millis();
-
-      // Scale thrust to 0-100 range
-      float thrustPercentage = (float)thrust / 65535.0 * 100.0;
-
-      Serial.print("Roll: "); Serial.print(Input_Roll);
-      Serial.print(", Pitch: "); Serial.print(Input_Pitch);
-      Serial.print(", Yaw: "); Serial.print(Input_Yaw);
-      Serial.print(", Thrust: "); Serial.print(thrust);
-      Serial.print(" ("); Serial.print(thrustPercentage, 1); Serial.println("%)");
     } else if (port == 0x07 && channel == 1) { // META_COMMAND_CHANNEL
       Serial.println("connection Lost");
       if (packetSize >= 2) {
@@ -112,24 +125,58 @@ void processUdpData() {
   }
 }
 
-void setup() {
-  Serial.begin(115200);
-  setupWiFi();
-  pinMode(2, OUTPUT);
-  digitalWrite(2, LOW);
-  Serial.println("Wi-Fi link ready");
+// Core 0 task: handles wireless UDP control link unrestricted by Core 1 flight logic
+void wifiControlTask(void *parameter) {
+  for (;;) {
+    processUdpData();
+
+    if (millis() - lastPacketTime > disconnectionTimeout) {
+      setSharedInputs(0, 0, 0, 0, false);
+      digitalWrite(2, LOW);
+    } else {
+      digitalWrite(2, HIGH);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
 }
 
+void setup() {
+  Serial.begin(115200);
+  pinMode(2, OUTPUT);
+  digitalWrite(2, LOW);
+
+  setupWiFi();
+
+  // Pin wireless control link to Core 0; Arduino loop() runs on Core 1
+  xTaskCreatePinnedToCore(
+      wifiControlTask,
+      "WiFiControlTask",
+      4096,
+      NULL,
+      1,
+      NULL,
+      0);
+
+  Serial.printf("Wi-Fi link running on Core 0 | Flight loop running on Core %d\n", xPortGetCoreID());
+}
+
+// Core 1 loop: reads latest control inputs and will run IMU, sensor fusion, PID, and flight logic
 void loop() {
+  getControlInputs(Input_Roll, Input_Pitch, Input_Yaw, thrust, linkConnected);
+
   unsigned long currentMillis = millis();
+  if (linkConnected && (currentMillis - lastPrintTime >= 100)) {
+    lastPrintTime = currentMillis;
+    float thrustPercentage = (float)thrust / 65535.0f * 100.0f;
 
-  processUdpData();
-
-  if (currentMillis - lastPacketTime > disconnectionTimeout) {
-    Input_Roll = Input_Pitch = Input_Yaw = 0;
-    thrust = 0;
-    digitalWrite(2, LOW);
-  } else {
-    digitalWrite(2, HIGH);
+    Serial.print("Core "); Serial.print(xPortGetCoreID());
+    Serial.print(" | Roll: "); Serial.print(Input_Roll);
+    Serial.print(", Pitch: "); Serial.print(Input_Pitch);
+    Serial.print(", Yaw: "); Serial.print(Input_Yaw);
+    Serial.print(", Thrust: "); Serial.print(thrust);
+    Serial.print(" ("); Serial.print(thrustPercentage, 1); Serial.println("%)");
   }
+
+  vTaskDelay(pdMS_TO_TICKS(1));
 }

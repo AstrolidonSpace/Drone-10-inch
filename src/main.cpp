@@ -23,11 +23,14 @@ float sharedRoll = 0, sharedPitch = 0, sharedYaw = 0;
 uint16_t sharedThrust = 0;
 bool sharedConnected = false;
 
-// Core 1 control variables (ready for IMU, sensor fusion, PID, and flight logic)
+// Core 1 control variables
 float Input_Roll = 0, Input_Pitch = 0, Input_Yaw = 0;
 uint16_t thrust = 0;
+uint16_t input_thrust = 0;
+uint16_t M1 = 0, M2 = 0, M3 = 0, M4 = 0; // M1 = Front Left, M2 = Back Left, M3 = Back Right, M4 = Front Right
 bool linkConnected = false;
 unsigned long lastPrintTime = 0;
+unsigned long ThrustZeroTime = 0;
 
 // IMU & Kalman variables (from Drone_FC_2.5 esp32-devmodule)
 float RateRoll, RatePitch, RateYaw;
@@ -41,6 +44,17 @@ const uint32_t LOOP_INTERVAL_US = 4000; // 250 Hz non-blocking loop interval
 float KalmanAngleRoll = 0, KalmanUncertaintyAngleRoll = 2 * 2;
 float KalmanAnglePitch = 0, KalmanUncertaintyAnglePitch = 2 * 2;
 float Kalman1DOutput[] = {0, 0};
+
+// Inner PID (Acro / Rate) variables (from Drone_FC_2.5 esp32-devmodule)
+float P_RateRoll = 1.00, P_RatePitch = 1.00, P_RateYaw = 1.00;
+float I_RateRoll = 0.00, I_RatePitch = 0.00, I_RateYaw = 0.00;
+float D_RateRoll = 0.00, D_RatePitch = 0.00, D_RateYaw = 0.00;
+float I_Ratemax = 20.0, I_Ratemin = -20.0;
+float V_max = 400.0, V_min = -400.0;
+float PERR = 0, PERP = 0, PERY = 0;
+float PIRR = 0, PIRP = 0, PIRY = 0;
+float ERR = 0, ERP = 0, ERY = 0;
+float ORoll = 0, OPitch = 0, OYaw = 0;
 
 // setpoint_t structure
 typedef struct {
@@ -207,6 +221,20 @@ void initialiseIMU(int time) {
   RateCalibrationYaw /= time;
 }
 
+void pid_equation(float Error, float P, float I, float D, float *PrevError, float *PrevItem, float *Output) {
+  float Pterm = P * Error;
+  *PrevItem += I * (Error + *PrevError) * DT / 2;
+  *PrevItem = constrain(*PrevItem, I_Ratemin, I_Ratemax);
+  float Dterm = D * (Error - *PrevError) / DT;
+  *Output = Pterm + *PrevItem + Dterm;
+  *Output = constrain(*Output, V_min, V_max);
+  *PrevError = Error;
+}
+
+void reset_pid() {
+  PERR = PERP = PERY = PIRR = PIRP = PIRY = 0;
+}
+
 // Core 0 task: handles wireless UDP control link unrestricted by Core 1 flight logic
 void wifiControlTask(void *parameter) {
   for (;;) {
@@ -242,16 +270,19 @@ void setup() {
 
   Serial.println("Calibrating IMU...");
   initialiseIMU(2000);
-  Serial.printf("Wi-Fi link on Core 0 | IMU + Flight loop (250 Hz) on Core %d\n", xPortGetCoreID());
+  Serial.printf("Wi-Fi link on Core 0 | IMU + Acro PID loop (250 Hz) on Core %d\n", xPortGetCoreID());
 
+  ThrustZeroTime = millis();
   LoopTimer = micros();
 }
 
-// Core 1 loop: non-blocking 250 Hz IMU + sensor fusion, plus easy access to Wi-Fi control inputs
+// Core 1 loop: non-blocking 250 Hz IMU, sensor fusion, and Acro inner rate PID
 void loop() {
   getControlInputs(Input_Roll, Input_Pitch, Input_Yaw, thrust, linkConnected);
 
   uint32_t currentMicros = micros();
+  unsigned long currentMillis = millis();
+
   if (currentMicros - LoopTimer >= LOOP_INTERVAL_US) {
     LoopTimer = currentMicros;
 
@@ -266,22 +297,60 @@ void loop() {
     kalman_1d(KalmanAnglePitch, KalmanUncertaintyAnglePitch, RatePitch, AnglePitch);
     KalmanAnglePitch = Kalman1DOutput[0];
     KalmanUncertaintyAnglePitch = Kalman1DOutput[1];
+
+    if (!linkConnected) {
+      input_thrust = 0;
+      ORoll = OPitch = OYaw = 0;
+      M1 = M2 = M3 = M4 = 0;
+      reset_pid();
+    } else {
+      input_thrust = (uint16_t)(thrust * 0.0308f);
+
+      if (input_thrust >= 10) {
+        ThrustZeroTime = currentMillis;
+      } else {
+        M1 = M2 = M3 = M4 = 0;
+      }
+
+      if (currentMillis - ThrustZeroTime > 2000) {
+        ORoll = OPitch = OYaw = 0;
+        M1 = M2 = M3 = M4 = 0;
+        reset_pid();
+      } else {
+        // Acro (rate) mode inner PID: setpoint rates directly from Wi-Fi inputs
+        ERR = Input_Roll - RateRoll;
+        ERP = Input_Pitch - RatePitch;
+        ERY = Input_Yaw - RateYaw;
+
+        pid_equation(ERR, P_RateRoll, I_RateRoll, D_RateRoll, &PERR, &PIRR, &ORoll);
+        pid_equation(ERP, P_RatePitch, I_RatePitch, D_RatePitch, &PERP, &PIRP, &OPitch);
+        pid_equation(ERY, P_RateYaw, I_RateYaw, D_RateYaw, &PERY, &PIRY, &OYaw);
+
+        if (input_thrust >= 10) {
+          M1 = (int)round(constrain((input_thrust + OPitch - ORoll - OYaw), 0, 2000) * 1.0235);
+          M2 = (int)round(constrain((input_thrust - OPitch - ORoll + OYaw), 0, 2000) * 1.0235);
+          M3 = (int)round(constrain((input_thrust - OPitch + ORoll - OYaw), 0, 2000) * 1.0235);
+          M4 = (int)round(constrain((input_thrust + OPitch + ORoll + OYaw), 0, 2000) * 1.0235);
+        }
+      }
+    }
   }
 
-  unsigned long currentMillis = millis();
   if (currentMillis - lastPrintTime >= 100) {
     lastPrintTime = currentMillis;
     Serial.printf(
-        "IMU Roll: %6.2f Pitch: %6.2f | Gyro(R/P/Y): %6.2f %6.2f %6.2f || WiFi[%s] R: %.2f P: %.2f Y: %.2f T: %u\n",
-        KalmanAngleRoll,
-        KalmanAnglePitch,
+        "Rate(R/P/Y): %6.2f %6.2f %6.2f | PID(R/P/Y): %6.2f %6.2f %6.2f | M: %4u %4u %4u %4u | WiFi[%s] T:%u\n",
         RateRoll,
         RatePitch,
         RateYaw,
+        ORoll,
+        OPitch,
+        OYaw,
+        M1,
+        M2,
+        M3,
+        M4,
         linkConnected ? "ON" : "OFF",
-        Input_Roll,
-        Input_Pitch,
-        Input_Yaw,
-        thrust);
+        input_thrust);
   }
 }

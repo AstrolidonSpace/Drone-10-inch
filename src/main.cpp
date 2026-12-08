@@ -1,6 +1,8 @@
 #include <Arduino.h>
+#include <Wire.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <math.h>
 #include <string.h>
 
 // Wi-Fi AP settings
@@ -26,6 +28,19 @@ float Input_Roll = 0, Input_Pitch = 0, Input_Yaw = 0;
 uint16_t thrust = 0;
 bool linkConnected = false;
 unsigned long lastPrintTime = 0;
+
+// IMU & Kalman variables (from Drone_FC_2.5 esp32-devmodule)
+float RateRoll, RatePitch, RateYaw;
+float RateCalibrationRoll, RateCalibrationPitch, RateCalibrationYaw;
+int RateCalibrationNumber;
+float AccX, AccY, AccZ;
+float AngleRoll, AnglePitch;
+uint32_t LoopTimer = 0;
+const float DT = 0.004f;
+const uint32_t LOOP_INTERVAL_US = 4000; // 250 Hz non-blocking loop interval
+float KalmanAngleRoll = 0, KalmanUncertaintyAngleRoll = 2 * 2;
+float KalmanAnglePitch = 0, KalmanUncertaintyAnglePitch = 2 * 2;
+float Kalman1DOutput[] = {0, 0};
 
 // setpoint_t structure
 typedef struct {
@@ -125,6 +140,73 @@ void processUdpData() {
   }
 }
 
+void kalman_1d(float KalmanState, float KalmanUncertainty, float KalmanInput, float KalmanMeasurement) {
+  KalmanState = KalmanState + DT * KalmanInput;
+  KalmanUncertainty = KalmanUncertainty + DT * DT * 4 * 4;
+  float KalmanGain = KalmanUncertainty * 1 / (1 * KalmanUncertainty + 3 * 3);
+  KalmanState = KalmanState + KalmanGain * (KalmanMeasurement - KalmanState);
+  KalmanUncertainty = (1 - KalmanGain) * KalmanUncertainty;
+  Kalman1DOutput[0] = KalmanState;
+  Kalman1DOutput[1] = KalmanUncertainty;
+}
+
+void gyro_signals() {
+  Wire.beginTransmission(0x68);
+  Wire.write(0x1A);
+  Wire.write(0x05);
+  Wire.endTransmission();
+  Wire.beginTransmission(0x68);
+  Wire.write(0x1C);
+  Wire.write(0x10);
+  Wire.endTransmission();
+  Wire.beginTransmission(0x68);
+  Wire.write(0x3B);
+  Wire.endTransmission();
+  Wire.requestFrom(0x68, 6);
+  int16_t AccXLSB = Wire.read() << 8 | Wire.read();
+  int16_t AccYLSB = Wire.read() << 8 | Wire.read();
+  int16_t AccZLSB = Wire.read() << 8 | Wire.read();
+  Wire.beginTransmission(0x68);
+  Wire.write(0x1B);
+  Wire.write(0x8);
+  Wire.endTransmission();
+  Wire.beginTransmission(0x68);
+  Wire.write(0x43);
+  Wire.endTransmission();
+  Wire.requestFrom(0x68, 6);
+  int16_t GyroX = Wire.read() << 8 | Wire.read();
+  int16_t GyroY = Wire.read() << 8 | Wire.read();
+  int16_t GyroZ = Wire.read() << 8 | Wire.read();
+  RateRoll = (float)GyroX / 65.5;
+  RatePitch = (float)GyroY / 65.5;
+  RateYaw = (float)GyroZ / 65.5;
+  AccX = (float)AccXLSB / 4096 - 0.02;
+  AccY = (float)AccYLSB / 4096 - 0.01;
+  AccZ = (float)AccZLSB / 4096 - 0.03;
+  AngleRoll = atan(AccY / sqrt(AccX * AccX + AccZ * AccZ)) * 1 / (3.142 / 180);
+  AnglePitch = -atan(AccX / sqrt(AccY * AccY + AccZ * AccZ)) * 1 / (3.142 / 180);
+}
+
+void initialiseIMU(int time) {
+  Wire.begin(); // Default ESP32 I2C: SDA = GPIO 21, SCL = GPIO 22
+  Wire.setClock(400000);
+  delay(250);
+  Wire.beginTransmission(0x68);
+  Wire.write(0x6B);
+  Wire.write(0x00);
+  Wire.endTransmission();
+  for (RateCalibrationNumber = 0; RateCalibrationNumber < time; RateCalibrationNumber++) {
+    gyro_signals();
+    RateCalibrationRoll += RateRoll;
+    RateCalibrationPitch += RatePitch;
+    RateCalibrationYaw += RateYaw;
+    delay(1);
+  }
+  RateCalibrationRoll /= time;
+  RateCalibrationPitch /= time;
+  RateCalibrationYaw /= time;
+}
+
 // Core 0 task: handles wireless UDP control link unrestricted by Core 1 flight logic
 void wifiControlTask(void *parameter) {
   for (;;) {
@@ -158,25 +240,48 @@ void setup() {
       NULL,
       0);
 
-  Serial.printf("Wi-Fi link running on Core 0 | Flight loop running on Core %d\n", xPortGetCoreID());
+  Serial.println("Calibrating IMU...");
+  initialiseIMU(2000);
+  Serial.printf("Wi-Fi link on Core 0 | IMU + Flight loop (250 Hz) on Core %d\n", xPortGetCoreID());
+
+  LoopTimer = micros();
 }
 
-// Core 1 loop: reads latest control inputs and will run IMU, sensor fusion, PID, and flight logic
+// Core 1 loop: non-blocking 250 Hz IMU + sensor fusion, plus easy access to Wi-Fi control inputs
 void loop() {
   getControlInputs(Input_Roll, Input_Pitch, Input_Yaw, thrust, linkConnected);
 
-  unsigned long currentMillis = millis();
-  if (linkConnected && (currentMillis - lastPrintTime >= 100)) {
-    lastPrintTime = currentMillis;
-    float thrustPercentage = (float)thrust / 65535.0f * 100.0f;
+  uint32_t currentMicros = micros();
+  if (currentMicros - LoopTimer >= LOOP_INTERVAL_US) {
+    LoopTimer = currentMicros;
 
-    Serial.print("Core "); Serial.print(xPortGetCoreID());
-    Serial.print(" | Roll: "); Serial.print(Input_Roll);
-    Serial.print(", Pitch: "); Serial.print(Input_Pitch);
-    Serial.print(", Yaw: "); Serial.print(Input_Yaw);
-    Serial.print(", Thrust: "); Serial.print(thrust);
-    Serial.print(" ("); Serial.print(thrustPercentage, 1); Serial.println("%)");
+    gyro_signals();
+    RateRoll -= RateCalibrationRoll;
+    RatePitch -= RateCalibrationPitch;
+    RateYaw -= RateCalibrationYaw;
+
+    kalman_1d(KalmanAngleRoll, KalmanUncertaintyAngleRoll, RateRoll, AngleRoll);
+    KalmanAngleRoll = Kalman1DOutput[0];
+    KalmanUncertaintyAngleRoll = Kalman1DOutput[1];
+    kalman_1d(KalmanAnglePitch, KalmanUncertaintyAnglePitch, RatePitch, AnglePitch);
+    KalmanAnglePitch = Kalman1DOutput[0];
+    KalmanUncertaintyAnglePitch = Kalman1DOutput[1];
   }
 
-  vTaskDelay(pdMS_TO_TICKS(1));
+  unsigned long currentMillis = millis();
+  if (currentMillis - lastPrintTime >= 100) {
+    lastPrintTime = currentMillis;
+    Serial.printf(
+        "IMU Roll: %6.2f Pitch: %6.2f | Gyro(R/P/Y): %6.2f %6.2f %6.2f || WiFi[%s] R: %.2f P: %.2f Y: %.2f T: %u\n",
+        KalmanAngleRoll,
+        KalmanAnglePitch,
+        RateRoll,
+        RatePitch,
+        RateYaw,
+        linkConnected ? "ON" : "OFF",
+        Input_Roll,
+        Input_Pitch,
+        Input_Yaw,
+        thrust);
+  }
 }

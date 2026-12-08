@@ -1,148 +1,135 @@
 #include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <string.h>
 
-#include "config.h"
-#include "wifi_link.h"
+// Wi-Fi AP settings
+const char *ssid = "ESP-DRONE_F09E9E21DB55";
+const char *password = "12345678";
+const IPAddress apIP(192, 168, 43, 42);
 
-namespace {
+// UDP settings
+const int udpPort = 2390;
+WiFiUDP udp;
+byte udpBuffer[31];
 
-WifiLink wifiLink;
-unsigned long lastTelemetryPrintMs = 0;
-bool liveStreamEnabled = true;
+// Control variables
+float Input_Pitch = 0, Input_Roll = 0, Input_Yaw = 0;
+uint16_t thrust = 0;
+unsigned long lastPacketTime = 0;
+const unsigned long disconnectionTimeout = 800;
 
-void printHelp() {
-  Serial.println();
-  Serial.println("--- Serial Monitor Commands ---");
-  Serial.println("  h : Show this help");
-  Serial.println("  s : Print Wi-Fi AP & link status");
-  Serial.println("  p : Toggle live setpoint print stream (10 Hz)");
-  Serial.println("  v : Toggle verbose raw UDP hex logging");
-  Serial.println("  r : Reset packet counters");
-  Serial.println("-------------------------------");
+// setpoint_t structure
+typedef struct {
+  float roll;
+  float pitch;
+  float yaw;
+  uint16_t thrust;
+} setpoint_t;
+
+// meta command enum
+enum metaCommand_e {
+  metaNotifySetpointsStop = 0,
+  nMetaCommands,
+};
+
+// decoder function
+void notifySetpointsStopDecoder(const void *data, size_t datalen) {
+  Serial.println("Stop command received");
+  Input_Roll = 0;
+  Input_Pitch = 0;
+  Input_Yaw = 0;
+  thrust = 0;
 }
 
-void printStatus() {
-  const WifiLinkStats& st = wifiLink.stats();
-  const ControlSetpoint& sp = wifiLink.setpoint();
-  Serial.println();
-  Serial.println("--- Wi-Fi Link Status ---");
-  Serial.printf("SSID: %s | IP: %s | UDP Port: %u\n",
-                DroneConfig::WIFI_SSID,
-                WiFi.softAPIP().toString().c_str(),
-                DroneConfig::UDP_PORT);
-  Serial.printf("Stations: %u | Link: %s | Rate: %lu pkt/s\n",
-                st.connectedStations,
-                st.connected ? "CONNECTED" : "WAITING/TIMEOUT",
-                static_cast<unsigned long>(st.packetsPerSecond));
-  Serial.printf("Packets total=%lu setpoint=%lu meta=%lu unknown=%lu bad=%lu\n",
-                static_cast<unsigned long>(st.totalPackets),
-                static_cast<unsigned long>(st.setpointPackets),
-                static_cast<unsigned long>(st.metaPackets),
-                static_cast<unsigned long>(st.unknownPackets),
-                static_cast<unsigned long>(st.malformedPackets));
-  Serial.printf("Setpoint -> Roll: %.2f | Pitch: %.2f | Yaw: %.2f | Thrust: %u (%.1f%%)\n",
-                sp.roll,
-                sp.pitch,
-                sp.yaw,
-                sp.thrust,
-                sp.thrustPercent);
-  Serial.println("-------------------------");
+// meta command decoder array
+typedef void (*metaCommandDecoder_t)(const void *data, size_t datalen);
+const static metaCommandDecoder_t metaCommandDecoders[] = {
+  [metaNotifySetpointsStop] = notifySetpointsStopDecoder,
+};
+
+// setpoint decoding function
+void crtpCommanderGenericDecodeSetpoint(setpoint_t *setpoint, byte *data) {
+  memcpy(&setpoint->roll, data, 4);
+  memcpy(&setpoint->pitch, data + 4, 4);
+  memcpy(&setpoint->yaw, data + 8, 4);
+  memcpy(&setpoint->thrust, data + 12, 2);
+  setpoint->pitch *= -1;
 }
 
-void handleSerialCommands() {
-  while (Serial.available() > 0) {
-    const char cmd = static_cast<char>(Serial.read());
-    if (cmd == '\r' || cmd == '\n' || cmd == ' ') {
-      continue;
+void setupWiFi() {
+  WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
+  WiFi.softAP(ssid, password);
+  Serial.print("AP IP address: ");
+  Serial.println(WiFi.softAPIP());
+  udp.begin(udpPort);
+}
+
+void processUdpData() {
+  int packetSize = udp.parsePacket();
+  if (packetSize >= 1) {
+    if (packetSize > (int)sizeof(udpBuffer)) {
+      packetSize = sizeof(udpBuffer);
     }
+    udp.read(udpBuffer, packetSize);
 
-    switch (cmd) {
-      case 'h':
-      case 'H':
-      case '?':
-        printHelp();
-        break;
-      case 's':
-      case 'S':
-        printStatus();
-        break;
-      case 'p':
-      case 'P':
-        liveStreamEnabled = !liveStreamEnabled;
-        Serial.printf("[CMD] Live print stream: %s\n",
-                      liveStreamEnabled ? "ON" : "OFF");
-        break;
-      case 'v':
-      case 'V':
-        wifiLink.setVerboseLogging(!wifiLink.isVerboseLogging());
-        Serial.printf("[CMD] Verbose raw UDP logging: %s\n",
-                      wifiLink.isVerboseLogging() ? "ON" : "OFF");
-        break;
-      case 'r':
-      case 'R':
-        wifiLink.resetStats();
-        Serial.println("[CMD] Packet stats reset");
-        break;
-      default:
-        Serial.printf("[CMD] Unknown '%c' (send 'h' for help)\n", cmd);
-        break;
-    }
-  }
-}
+    byte header = udpBuffer[0];
+    byte port = (header >> 4) & 0x0F;
+    byte channel = header & 0x03;
 
-void printTelemetryIfDue(unsigned long now) {
-  if (!liveStreamEnabled) {
-    return;
-  }
-  if (now - lastTelemetryPrintMs < DroneConfig::TELEMETRY_PRINT_INTERVAL_MS) {
-    return;
-  }
-  lastTelemetryPrintMs = now;
+    if (port == 0x03 || (port == 0x07 && channel == 0)) { // CRTP_PORT_SETPOINT or GENERIC setpoint
+      if (packetSize < 15) {
+        return;
+      }
 
-  const WifiLinkStats& st = wifiLink.stats();
-  const ControlSetpoint& sp = wifiLink.setpoint();
+      setpoint_t setpoint;
+      crtpCommanderGenericDecodeSetpoint(&setpoint, &udpBuffer[1]);
 
-  if (st.connected) {
-    Serial.printf(
-        "[CTRL] Roll:%7.2f | Pitch:%7.2f | Yaw:%7.2f | Thrust:%5u (%5.1f%%) | %lu Hz | STA:%u\n",
-        sp.roll,
-        sp.pitch,
-        sp.yaw,
-        sp.thrust,
-        sp.thrustPercent,
-        static_cast<unsigned long>(st.packetsPerSecond),
-        st.connectedStations);
-  } else {
-    static unsigned long lastWaitingPrintMs = 0;
-    if (now - lastWaitingPrintMs >= 2000) {
-      lastWaitingPrintMs = now;
-      Serial.printf(
-          "[WAIT] AP:%s (%s:%u) | STA:%u | TotalPkts:%lu\n",
-          DroneConfig::WIFI_SSID,
-          WiFi.softAPIP().toString().c_str(),
-          DroneConfig::UDP_PORT,
-          st.connectedStations,
-          static_cast<unsigned long>(st.totalPackets));
+      Input_Roll = setpoint.roll;
+      Input_Pitch = setpoint.pitch;
+      Input_Yaw = setpoint.yaw;
+      thrust = setpoint.thrust;
+
+      lastPacketTime = millis();
+
+      // Scale thrust to 0-100 range
+      float thrustPercentage = (float)thrust / 65535.0 * 100.0;
+
+      Serial.print("Roll: "); Serial.print(Input_Roll);
+      Serial.print(", Pitch: "); Serial.print(Input_Pitch);
+      Serial.print(", Yaw: "); Serial.print(Input_Yaw);
+      Serial.print(", Thrust: "); Serial.print(thrust);
+      Serial.print(" ("); Serial.print(thrustPercentage, 1); Serial.println("%)");
+    } else if (port == 0x07 && channel == 1) { // META_COMMAND_CHANNEL
+      Serial.println("connection Lost");
+      if (packetSize >= 2) {
+        uint8_t metaCmd = udpBuffer[1];
+        if (metaCmd < nMetaCommands && (metaCommandDecoders[metaCmd] != NULL)) {
+          metaCommandDecoders[metaCmd](&udpBuffer[2], packetSize - 2);
+        }
+      }
     }
   }
 }
-
-}  // namespace
 
 void setup() {
-  Serial.begin(DroneConfig::SERIAL_BAUD);
-  delay(200);
-
-  pinMode(DroneConfig::STATUS_LED_PIN, OUTPUT);
-  digitalWrite(DroneConfig::STATUS_LED_PIN, LOW);
-
-  wifiLink.begin();
-  printHelp();
+  Serial.begin(115200);
+  setupWiFi();
+  pinMode(2, OUTPUT);
+  digitalWrite(2, LOW);
+  Serial.println("Wi-Fi link ready");
 }
 
 void loop() {
-  wifiLink.update();
-  digitalWrite(DroneConfig::STATUS_LED_PIN, wifiLink.isConnected() ? HIGH : LOW);
+  unsigned long currentMillis = millis();
 
-  handleSerialCommands();
-  printTelemetryIfDue(millis());
+  processUdpData();
+
+  if (currentMillis - lastPacketTime > disconnectionTimeout) {
+    Input_Roll = Input_Pitch = Input_Yaw = 0;
+    thrust = 0;
+    digitalWrite(2, LOW);
+  } else {
+    digitalWrite(2, HIGH);
+  }
 }

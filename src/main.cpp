@@ -4,6 +4,7 @@
 #include <WiFiUdp.h>
 #include <math.h>
 #include <string.h>
+#include "esp32-hal-ledc.h"
 
 // Wi-Fi AP settings
 const char *ssid = "ESP-DRONE_F09E9E21DB55";
@@ -23,11 +24,36 @@ float sharedRoll = 0, sharedPitch = 0, sharedYaw = 0;
 uint16_t sharedThrust = 0;
 bool sharedConnected = false;
 
+// SimonK BLDC ESC PWM settings: 250 Hz (4000 us period), 12-bit (0..4095)
+const uint8_t M1_PIN = 25; // Front Left
+const uint8_t M2_PIN = 14; // Back Left
+const uint8_t M3_PIN = 27; // Back Right
+const uint8_t M4_PIN = 26; // Front Right
+const uint16_t PWM_FREQUENCY = 250;
+const uint8_t PWM_BIT_RATE = 12;
+const float PWM_PERIOD_US = 4000.0f;
+const float PWM_MAX_DUTY = 4095.0f;
+const float ESC_MIN_PULSE_US = 1000.0f;
+const float ESC_MAX_PULSE_US = 2000.0f;
+const uint16_t ESC_MIN_DUTY = 1024; // round(1000 / 4000 * 4095)
+
+struct MotorChannel {
+  uint8_t pin;
+  uint8_t ledcChannel;
+};
+
+const MotorChannel motorChannels[4] = {
+  {M1_PIN, 0},
+  {M2_PIN, 1},
+  {M3_PIN, 2},
+  {M4_PIN, 3},
+};
+
 // Core 1 control variables
 float Input_Roll = 0, Input_Pitch = 0, Input_Yaw = 0;
 uint16_t thrust = 0;
-uint16_t input_thrust = 0;
-uint16_t M1 = 0, M2 = 0, M3 = 0, M4 = 0; // M1 = Front Left, M2 = Back Left, M3 = Back Right, M4 = Front Right
+float input_thrust = ESC_MIN_PULSE_US; // Throttle in microseconds (1000..2000 us)
+uint16_t M1 = ESC_MIN_DUTY, M2 = ESC_MIN_DUTY, M3 = ESC_MIN_DUTY, M4 = ESC_MIN_DUTY;
 bool linkConnected = false;
 unsigned long lastPrintTime = 0;
 unsigned long ThrustZeroTime = 0;
@@ -69,6 +95,36 @@ enum metaCommand_e {
   metaNotifySetpointsStop = 0,
   nMetaCommands,
 };
+
+uint16_t pulseUsToDuty(float pulseUs) {
+  float clampedUs = constrain(pulseUs, ESC_MIN_PULSE_US, ESC_MAX_PULSE_US);
+  return (uint16_t)round(clampedUs * PWM_MAX_DUTY / PWM_PERIOD_US);
+}
+
+void initMotorPwm() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcSetClockSource(LEDC_USE_APB_CLK);
+  for (const auto &motor : motorChannels) {
+    ledcAttach(motor.pin, PWM_FREQUENCY, PWM_BIT_RATE);
+  }
+#else
+  for (const auto &motor : motorChannels) {
+    ledcSetup(motor.ledcChannel, PWM_FREQUENCY, PWM_BIT_RATE);
+    ledcAttachPin(motor.pin, motor.ledcChannel);
+  }
+#endif
+}
+
+void writeMotors(uint16_t m1, uint16_t m2, uint16_t m3, uint16_t m4) {
+  const uint16_t duties[4] = {m1, m2, m3, m4};
+  for (uint8_t i = 0; i < 4; i++) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    ledcWrite(motorChannels[i].pin, duties[i]);
+#else
+    ledcWrite(motorChannels[i].ledcChannel, duties[i]);
+#endif
+  }
+}
 
 void setSharedInputs(float roll, float pitch, float yaw, uint16_t throttle, bool connected) {
   portENTER_CRITICAL(&inputMux);
@@ -256,6 +312,10 @@ void setup() {
   pinMode(2, OUTPUT);
   digitalWrite(2, LOW);
 
+  // Initialize 250 Hz 12-bit PWM and hold SimonK ESCs at 1000 us (duty 1024)
+  initMotorPwm();
+  writeMotors(ESC_MIN_DUTY, ESC_MIN_DUTY, ESC_MIN_DUTY, ESC_MIN_DUTY);
+
   setupWiFi();
 
   // Pin wireless control link to Core 0; Arduino loop() runs on Core 1
@@ -270,13 +330,13 @@ void setup() {
 
   Serial.println("Calibrating IMU...");
   initialiseIMU(2000);
-  Serial.printf("Wi-Fi link on Core 0 | IMU + Acro PID loop (250 Hz) on Core %d\n", xPortGetCoreID());
+  Serial.printf("Wi-Fi link on Core 0 | IMU + Acro PID + 250Hz 12-bit ESC PWM on Core %d\n", xPortGetCoreID());
 
   ThrustZeroTime = millis();
   LoopTimer = micros();
 }
 
-// Core 1 loop: non-blocking 250 Hz IMU, sensor fusion, and Acro inner rate PID
+// Core 1 loop: non-blocking 250 Hz IMU, sensor fusion, Acro inner PID, and SimonK ESC PWM output
 void loop() {
   getControlInputs(Input_Roll, Input_Pitch, Input_Yaw, thrust, linkConnected);
 
@@ -299,22 +359,23 @@ void loop() {
     KalmanUncertaintyAnglePitch = Kalman1DOutput[1];
 
     if (!linkConnected) {
-      input_thrust = 0;
+      input_thrust = ESC_MIN_PULSE_US;
       ORoll = OPitch = OYaw = 0;
-      M1 = M2 = M3 = M4 = 0;
+      M1 = M2 = M3 = M4 = ESC_MIN_DUTY;
       reset_pid();
     } else {
-      input_thrust = (uint16_t)(thrust * 0.0308f);
+      // Scale thrust (0..65535) to SimonK ESC pulse width (1000..2000 us)
+      input_thrust = ESC_MIN_PULSE_US + ((float)thrust * 1000.0f / 65535.0f);
 
-      if (input_thrust >= 10) {
+      if (input_thrust >= 1010.0f) {
         ThrustZeroTime = currentMillis;
       } else {
-        M1 = M2 = M3 = M4 = 0;
+        M1 = M2 = M3 = M4 = ESC_MIN_DUTY;
       }
 
       if (currentMillis - ThrustZeroTime > 2000) {
         ORoll = OPitch = OYaw = 0;
-        M1 = M2 = M3 = M4 = 0;
+        M1 = M2 = M3 = M4 = ESC_MIN_DUTY;
         reset_pid();
       } else {
         // Acro (rate) mode inner PID: setpoint rates directly from Wi-Fi inputs
@@ -326,20 +387,22 @@ void loop() {
         pid_equation(ERP, P_RatePitch, I_RatePitch, D_RatePitch, &PERP, &PIRP, &OPitch);
         pid_equation(ERY, P_RateYaw, I_RateYaw, D_RateYaw, &PERY, &PIRY, &OYaw);
 
-        if (input_thrust >= 10) {
-          M1 = (int)round(constrain((input_thrust + OPitch - ORoll - OYaw), 0, 2000) * 1.0235);
-          M2 = (int)round(constrain((input_thrust - OPitch - ORoll + OYaw), 0, 2000) * 1.0235);
-          M3 = (int)round(constrain((input_thrust - OPitch + ORoll - OYaw), 0, 2000) * 1.0235);
-          M4 = (int)round(constrain((input_thrust + OPitch + ORoll + OYaw), 0, 2000) * 1.0235);
+        if (input_thrust >= 1010.0f) {
+          M1 = pulseUsToDuty(input_thrust + OPitch - ORoll - OYaw);
+          M2 = pulseUsToDuty(input_thrust - OPitch - ORoll + OYaw);
+          M3 = pulseUsToDuty(input_thrust - OPitch + ORoll - OYaw);
+          M4 = pulseUsToDuty(input_thrust + OPitch + ORoll + OYaw);
         }
       }
     }
+
+    writeMotors(M1, M2, M3, M4);
   }
 
   if (currentMillis - lastPrintTime >= 100) {
     lastPrintTime = currentMillis;
     Serial.printf(
-        "Rate(R/P/Y): %6.2f %6.2f %6.2f | PID(R/P/Y): %6.2f %6.2f %6.2f | M: %4u %4u %4u %4u | WiFi[%s] T:%u\n",
+        "Rate(R/P/Y): %6.2f %6.2f %6.2f | PID(R/P/Y): %6.2f %6.2f %6.2f | PWM(12b): %4u %4u %4u %4u | WiFi[%s] Thr:%4.0fus\n",
         RateRoll,
         RatePitch,
         RateYaw,

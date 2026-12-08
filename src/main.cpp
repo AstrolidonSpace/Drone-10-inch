@@ -36,6 +36,10 @@ const float PWM_MAX_DUTY = 4095.0f;
 const float ESC_MIN_PULSE_US = 1000.0f;
 const float ESC_MAX_PULSE_US = 2000.0f;
 const uint16_t ESC_MIN_DUTY = 1024; // round(1000 / 4000 * 4095)
+const uint16_t ESC_MAX_DUTY = 2048; // round(2000 / 4000 * 4095)
+
+// Toggle ESC calibration on boot (REMOVE PROPELLERS before setting to true)
+const bool ENABLE_ESC_CALIBRATION = false;
 
 struct MotorChannel {
   uint8_t pin;
@@ -124,6 +128,19 @@ void writeMotors(uint16_t m1, uint16_t m2, uint16_t m3, uint16_t m4) {
     ledcWrite(motorChannels[i].ledcChannel, duties[i]);
 #endif
   }
+}
+
+void calibrateESCs() {
+  Serial.println("=== ESC Calibration ===");
+  Serial.println("Step 1: Sending MAX throttle (2000 us)...");
+  writeMotors(ESC_MAX_DUTY, ESC_MAX_DUTY, ESC_MAX_DUTY, ESC_MAX_DUTY);
+  delay(3000);
+
+  Serial.println("Step 2: Sending MIN throttle (1000 us)...");
+  writeMotors(ESC_MIN_DUTY, ESC_MIN_DUTY, ESC_MIN_DUTY, ESC_MIN_DUTY);
+  delay(3000);
+
+  Serial.println("ESC Calibration Done!");
 }
 
 void setSharedInputs(float roll, float pitch, float yaw, uint16_t throttle, bool connected) {
@@ -312,9 +329,13 @@ void setup() {
   pinMode(2, OUTPUT);
   digitalWrite(2, LOW);
 
-  // Initialize 250 Hz 12-bit PWM and hold SimonK ESCs at 1000 us (duty 1024)
+  // Initialize 250 Hz 12-bit PWM and optionally calibrate SimonK ESCs
   initMotorPwm();
-  writeMotors(ESC_MIN_DUTY, ESC_MIN_DUTY, ESC_MIN_DUTY, ESC_MIN_DUTY);
+  if (ENABLE_ESC_CALIBRATION) {
+    calibrateESCs();
+  } else {
+    writeMotors(ESC_MIN_DUTY, ESC_MIN_DUTY, ESC_MIN_DUTY, ESC_MIN_DUTY);
+  }
 
   setupWiFi();
 

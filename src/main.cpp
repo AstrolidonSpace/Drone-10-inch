@@ -24,9 +24,9 @@ float sharedRoll = 0, sharedPitch = 0, sharedYaw = 0;
 uint16_t sharedThrust = 0;
 bool sharedConnected = false;
 
-// I2C pins (reversed from default 21/22)
-const uint8_t I2C_SDA_PIN = 22;
-const uint8_t I2C_SCL_PIN = 21;
+// I2C pins
+const uint8_t I2C_SDA_PIN = 21;
+const uint8_t I2C_SCL_PIN = 22;
 
 // SimonK BLDC ESC PWM settings: 250 Hz (4000 us period), 12-bit (0..4095)
 const uint8_t M1_PIN = 14; // Front Left
@@ -44,6 +44,9 @@ const uint16_t ESC_MAX_DUTY = 2048; // round(2000 / 4000 * 4095)
 
 // Toggle ESC calibration on boot (REMOVE PROPELLERS before setting to true)
 const bool ENABLE_ESC_CALIBRATION = false;
+
+// Flight mode: true = Angle (self-leveling) mode, false = Acro (rate) mode
+const bool ANGLE_MODE = true;
 
 struct MotorChannel {
   uint8_t pin;
@@ -79,7 +82,16 @@ float KalmanAngleRoll = 0, KalmanUncertaintyAngleRoll = 2 * 2;
 float KalmanAnglePitch = 0, KalmanUncertaintyAnglePitch = 2 * 2;
 float Kalman1DOutput[] = {0, 0};
 
-// Inner PID (Acro / Rate) variables (from Drone_FC_2.5 esp32-devmodule)
+// Outer PID (Angle mode) variables (from Drone_FC_2.5 esp32-devmodule)
+float P_AngleRoll = 2.00, P_AnglePitch = 2.00;
+float I_AngleRoll = 0.00, I_AnglePitch = 0.00;
+float D_AngleRoll = 0.00, D_AnglePitch = 0.00;
+float I_Anglemax = 400.0, I_Anglemin = -400.0;
+float PEAR = 0, PEAP = 0;
+float PIAR = 0, PIAP = 0;
+float EAR = 0, EAP = 0;
+
+// Inner PID (Rate) variables (from Drone_FC_2.5 esp32-devmodule)
 float P_RateRoll = 1.00, P_RatePitch = 1.00, P_RateYaw = 1.00;
 float I_RateRoll = 0.00, I_RatePitch = 0.00, I_RateYaw = 0.00;
 float D_RateRoll = 0.00, D_RatePitch = 0.00, D_RateYaw = 0.00;
@@ -298,10 +310,10 @@ void initialiseIMU(int time) {
   RateCalibrationYaw /= time;
 }
 
-void pid_equation(float Error, float P, float I, float D, float *PrevError, float *PrevItem, float *Output) {
+void pid_equation(float Error, float P, float I, float D, float I_min, float I_max, float *PrevError, float *PrevItem, float *Output) {
   float Pterm = P * Error;
   *PrevItem += I * (Error + *PrevError) * DT / 2;
-  *PrevItem = constrain(*PrevItem, I_Ratemin, I_Ratemax);
+  *PrevItem = constrain(*PrevItem, I_min, I_max);
   float Dterm = D * (Error - *PrevError) / DT;
   *Output = Pterm + *PrevItem + Dterm;
   *Output = constrain(*Output, V_min, V_max);
@@ -310,6 +322,7 @@ void pid_equation(float Error, float P, float I, float D, float *PrevError, floa
 
 void reset_pid() {
   PERR = PERP = PERY = PIRR = PIRP = PIRY = 0;
+  PEAR = PEAP = PIAR = PIAP = 0;
 }
 
 // Core 0 task: handles wireless UDP control link unrestricted by Core 1 flight logic
@@ -355,13 +368,15 @@ void setup() {
 
   Serial.println("Calibrating IMU...");
   initialiseIMU(2000);
-  Serial.printf("Wi-Fi link on Core 0 | IMU + Acro PID + 250Hz 12-bit ESC PWM on Core %d\n", xPortGetCoreID());
+  Serial.printf("Wi-Fi link on Core 0 | IMU + %s PID + 250Hz 12-bit ESC PWM on Core %d\n",
+                ANGLE_MODE ? "Angle" : "Acro",
+                xPortGetCoreID());
 
   ThrustZeroTime = millis();
   LoopTimer = micros();
 }
 
-// Core 1 loop: non-blocking 250 Hz IMU, sensor fusion, Acro inner PID, and SimonK ESC PWM output
+// Core 1 loop: non-blocking 250 Hz IMU, sensor fusion, Angle/Rate PID, and SimonK ESC PWM output
 void loop() {
   getControlInputs(Input_Roll, Input_Pitch, Input_Yaw, thrust, linkConnected);
 
@@ -385,6 +400,7 @@ void loop() {
 
     if (!linkConnected) {
       input_thrust = ESC_MIN_PULSE_US;
+      EAR = EAP = 0;
       ORoll = OPitch = OYaw = 0;
       M1 = M2 = M3 = M4 = ESC_MIN_DUTY;
       reset_pid();
@@ -399,18 +415,28 @@ void loop() {
       }
 
       if (currentMillis - ThrustZeroTime > 2000) {
+        EAR = EAP = 0;
         ORoll = OPitch = OYaw = 0;
         M1 = M2 = M3 = M4 = ESC_MIN_DUTY;
         reset_pid();
       } else {
-        // Acro (rate) mode inner PID: setpoint rates directly from Wi-Fi inputs
-        ERR = Input_Roll - RateRoll;
-        ERP = Input_Pitch - RatePitch;
+        if (ANGLE_MODE) {
+          // Outer Angle PID: desired angles (Input_Roll/Pitch) -> target rates (EAR/EAP)
+          pid_equation(Input_Roll - KalmanAngleRoll, P_AngleRoll, I_AngleRoll, D_AngleRoll, I_Anglemin, I_Anglemax, &PEAR, &PIAR, &EAR);
+          pid_equation(Input_Pitch - KalmanAnglePitch, P_AnglePitch, I_AnglePitch, D_AnglePitch, I_Anglemin, I_Anglemax, &PEAP, &PIAP, &EAP);
+
+          ERR = EAR - RateRoll;
+          ERP = EAP - RatePitch;
+        } else {
+          // Acro (rate) mode: setpoint rates directly from Wi-Fi inputs
+          ERR = Input_Roll - RateRoll;
+          ERP = Input_Pitch - RatePitch;
+        }
         ERY = Input_Yaw - RateYaw;
 
-        pid_equation(ERR, P_RateRoll, I_RateRoll, D_RateRoll, &PERR, &PIRR, &ORoll);
-        pid_equation(ERP, P_RatePitch, I_RatePitch, D_RatePitch, &PERP, &PIRP, &OPitch);
-        pid_equation(ERY, P_RateYaw, I_RateYaw, D_RateYaw, &PERY, &PIRY, &OYaw);
+        pid_equation(ERR, P_RateRoll, I_RateRoll, D_RateRoll, I_Ratemin, I_Ratemax, &PERR, &PIRR, &ORoll);
+        pid_equation(ERP, P_RatePitch, I_RatePitch, D_RatePitch, I_Ratemin, I_Ratemax, &PERP, &PIRP, &OPitch);
+        pid_equation(ERY, P_RateYaw, I_RateYaw, D_RateYaw, I_Ratemin, I_Ratemax, &PERY, &PIRY, &OYaw);
 
         if (input_thrust >= 1010.0f) {
           M1 = pulseUsToDuty(input_thrust + OPitch - ORoll - OYaw);
@@ -427,7 +453,9 @@ void loop() {
   if (currentMillis - lastPrintTime >= 100) {
     lastPrintTime = currentMillis;
     Serial.printf(
-        "Rate(R/P/Y): %6.2f %6.2f %6.2f | PID(R/P/Y): %6.2f %6.2f %6.2f | PWM(12b): %4u %4u %4u %4u | WiFi[%s] Thr:%4.0fus\n",
+        "Ang(R/P): %6.2f %6.2f | Rate(R/P/Y): %6.2f %6.2f %6.2f | PID(R/P/Y): %6.2f %6.2f %6.2f | PWM(12b): %4u %4u %4u %4u | WiFi[%s] Thr:%4.0fus\n",
+        KalmanAngleRoll,
+        KalmanAnglePitch,
         RateRoll,
         RatePitch,
         RateYaw,

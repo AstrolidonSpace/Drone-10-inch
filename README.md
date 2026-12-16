@@ -4,7 +4,7 @@
   - **SSID**: `ESP-DRONE_F09E9E21DB55` | **Password**: `12345678` | **AP IP**: `192.168.43.42` | **UDP Port**: `2390`
 - **Core 1 (`loop()`)**:
   - Reads `Input_Roll`, `Input_Pitch`, `Input_Yaw`, `thrust`, and `linkConnected` thread-safely via `getControlInputs(...)`.
-  - Runs MPU6050 IMU (`SDA = GPIO 22`, `SCL = GPIO 21`), 1D Kalman filter, and Acro inner rate PID at `250 Hz` (`DT = 0.004`, `LOOP_INTERVAL_US = 4000`) in a non-blocking loop.
+  - Runs MPU6050 IMU (`SDA = GPIO 21`, `SCL = GPIO 22`), 1D Kalman filter, and cascaded Angle/Rate PID (`ANGLE_MODE = true`) at `250 Hz` (`DT = 0.004`, `LOOP_INTERVAL_US = 4000`) in a non-blocking loop.
   - Outputs `250 Hz` `12-bit` PWM for SimonK BLDC ESCs (`1000..2000 us` -> duty `1024..2048`) on pins `M1 = GPIO 14` (FL), `M2 = GPIO 27` (BL), `M3 = GPIO 25` (BR), `M4 = GPIO 26` (FR).
   - Toggle `ENABLE_ESC_CALIBRATION` (`true`/`false`) in `src/main.cpp` to run the `2000 us` -> `1000 us` ESC calibration step during `setup()` (remove propellers first).
-  - Prints gyro rates, PID outputs (`ORoll`, `OPitch`, `OYaw`), `M1..M4` 12-bit PWM duties, and Wi-Fi status to Serial Monitor (`115200` baud) every `100 ms`.
+  - Prints Kalman angles (`Ang`), gyro rates (`Rate`), PID outputs (`ORoll`, `OPitch`, `OYaw`), `M1..M4` 12-bit PWM duties, and Wi-Fi status to Serial Monitor (`115200` baud) every `100 ms`.

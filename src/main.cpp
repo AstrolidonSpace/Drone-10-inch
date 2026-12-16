@@ -24,10 +24,14 @@ float sharedRoll = 0, sharedPitch = 0, sharedYaw = 0;
 uint16_t sharedThrust = 0;
 bool sharedConnected = false;
 
+// I2C pins (reversed from default 21/22)
+const uint8_t I2C_SDA_PIN = 22;
+const uint8_t I2C_SCL_PIN = 21;
+
 // SimonK BLDC ESC PWM settings: 250 Hz (4000 us period), 12-bit (0..4095)
-const uint8_t M1_PIN = 25; // Front Left
-const uint8_t M2_PIN = 14; // Back Left
-const uint8_t M3_PIN = 27; // Back Right
+const uint8_t M1_PIN = 14; // Front Left
+const uint8_t M2_PIN = 27; // Back Left
+const uint8_t M3_PIN = 25; // Back Right
 const uint8_t M4_PIN = 26; // Front Right
 const uint16_t PWM_FREQUENCY = 250;
 const uint8_t PWM_BIT_RATE = 12;
@@ -275,7 +279,7 @@ void gyro_signals() {
 }
 
 void initialiseIMU(int time) {
-  Wire.begin(); // Default ESP32 I2C: SDA = GPIO 21, SCL = GPIO 22
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
   Wire.setClock(400000);
   delay(250);
   Wire.beginTransmission(0x68);

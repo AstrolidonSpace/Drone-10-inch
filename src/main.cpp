@@ -82,7 +82,7 @@ float KalmanAngleRoll = 0, KalmanUncertaintyAngleRoll = 2 * 2;
 float KalmanAnglePitch = 0, KalmanUncertaintyAnglePitch = 2 * 2;
 float Kalman1DOutput[] = {0, 0};
 
-// Outer PID (Angle mode) variables (from Drone_FC_2.5 esp32-devmodule)
+// Outer PID (Angle mode) variables — F450 + A2212 1000kV + 10" plastic props
 float P_AngleRoll = 2.00, P_AnglePitch = 2.00;
 float I_AngleRoll = 0.00, I_AnglePitch = 0.00;
 float D_AngleRoll = 0.00, D_AnglePitch = 0.00;
@@ -91,11 +91,11 @@ float PEAR = 0, PEAP = 0;
 float PIAR = 0, PIAP = 0;
 float EAR = 0, EAP = 0;
 
-// Inner PID (Rate) variables (from Drone_FC_2.5 esp32-devmodule)
-float P_RateRoll = 1.00, P_RatePitch = 1.00, P_RateYaw = 1.00;
-float I_RateRoll = 0.00, I_RatePitch = 0.00, I_RateYaw = 0.00;
-float D_RateRoll = 0.00, D_RatePitch = 0.00, D_RateYaw = 0.00;
-float I_Ratemax = 20.0, I_Ratemin = -20.0;
+// Inner PID (Rate) variables — F450 + A2212 1000kV + 10" plastic props (output in us)
+float P_RateRoll = 0.60, P_RatePitch = 0.60, P_RateYaw = 2.00;
+float I_RateRoll = 2.50, I_RatePitch = 2.50, I_RateYaw = 8.00;
+float D_RateRoll = 0.025, D_RatePitch = 0.025, D_RateYaw = 0.00;
+float I_Ratemax = 150.0, I_Ratemin = -150.0;
 float V_max = 400.0, V_min = -400.0;
 float PERR = 0, PERP = 0, PERY = 0;
 float PIRR = 0, PIRP = 0, PIRY = 0;

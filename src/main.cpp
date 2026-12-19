@@ -5,6 +5,7 @@
 #include <math.h>
 #include <string.h>
 #include "esp32-hal-ledc.h"
+#include "blackbox.h"
 
 // Wi-Fi AP settings
 const char *ssid = "ESP-DRONE_F09E9E21DB55";
@@ -68,6 +69,7 @@ uint16_t M1 = ESC_MIN_DUTY, M2 = ESC_MIN_DUTY, M3 = ESC_MIN_DUTY, M4 = ESC_MIN_D
 bool linkConnected = false;
 unsigned long lastPrintTime = 0;
 unsigned long ThrustZeroTime = 0;
+BlackboxLogger blackbox;
 
 // IMU & Kalman variables (from Drone_FC_2.5 esp32-devmodule)
 float RateRoll, RatePitch, RateYaw;
@@ -527,6 +529,7 @@ void setup() {
   initialiseIMU(2000);
   Serial.println("Calibrating BME280...");
   initialiseBaro();
+  blackbox.begin();
   Serial.printf("Wi-Fi link on Core 0 | IMU + BME280 + %s PID + 250Hz 12-bit ESC PWM on Core %d\n",
                 ANGLE_MODE ? "Angle" : "Acro",
                 xPortGetCoreID());
@@ -620,7 +623,33 @@ void loop() {
     }
 
     writeMotors(M1, M2, M3, M4);
+
+    const bool armed = linkConnected && (input_thrust >= 1010.0f);
+    blackbox.update(armed,
+                    KalmanAngleRoll,
+                    KalmanAnglePitch,
+                    RateRoll,
+                    RatePitch,
+                    RateYaw,
+                    Input_Roll,
+                    Input_Pitch,
+                    Input_Yaw,
+                    ORoll,
+                    OPitch,
+                    OYaw,
+                    AltitudeKalman,
+                    VerticalVelocityKalman,
+                    input_thrust,
+                    M1,
+                    M2,
+                    M3,
+                    M4,
+                    linkConnected,
+                    ANGLE_MODE,
+                    bme280Ready);
   }
+
+  blackbox.handleSerial(linkConnected && (input_thrust >= 1010.0f));
 
   if (currentMillis - lastPrintTime >= 100) {
     lastPrintTime = currentMillis;

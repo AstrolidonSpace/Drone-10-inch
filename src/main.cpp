@@ -28,6 +28,7 @@ bool sharedConnected = false;
 // I2C pins
 const uint8_t I2C_SDA_PIN = 21;
 const uint8_t I2C_SCL_PIN = 22;
+const bool SerialDebug = false; // Set to true to enable serial debug output
 
 // SimonK BLDC ESC PWM settings: 250 Hz (4000 us period), 12-bit (0..4095)
 const uint8_t M1_PIN = 14; // Front Left
@@ -45,6 +46,10 @@ const uint16_t ESC_MAX_DUTY = 2048; // round(2000 / 4000 * 4095)
 
 // Toggle ESC calibration on boot (REMOVE PROPELLERS before setting to true)
 const bool ENABLE_ESC_CALIBRATION = false;
+
+// Toggle startup motor spin confirmation (FL -> BL -> BR -> FR)
+const bool ENABLE_STARTUP_MOTOR_TEST = true;
+const float STARTUP_TEST_PULSE_US = 1120.0f;
 
 // Flight mode: true = Angle (self-leveling) mode, false = Acro (rate) mode
 const bool ANGLE_MODE = true;
@@ -172,6 +177,32 @@ void calibrateESCs() {
   delay(3000);
 
   Serial.println("ESC Calibration Done!");
+}
+
+void startupMotorTest() {
+  const uint16_t testDuty = pulseUsToDuty(STARTUP_TEST_PULSE_US);
+  const char *names[4] = {"FL (M1)", "BL (M2)", "BR (M3)", "FR (M4)"};
+  Serial.println("Startup motor check: FL -> BL -> BR -> FR");
+  for (uint8_t i = 0; i < 4; i++) {
+    Serial.printf("  Spinning %s...\n", names[i]);
+    writeMotors(
+        i == 0 ? testDuty : ESC_MIN_DUTY,
+        i == 1 ? testDuty : ESC_MIN_DUTY,
+        i == 2 ? testDuty : ESC_MIN_DUTY,
+        i == 3 ? testDuty : ESC_MIN_DUTY);
+    delay(300);
+    writeMotors(ESC_MIN_DUTY, ESC_MIN_DUTY, ESC_MIN_DUTY, ESC_MIN_DUTY);
+    delay(200);
+  }
+}
+
+void ledStartupDoubleBlink() {
+  for (int i = 0; i < 2; i++) {
+    digitalWrite(2, HIGH);
+    delay(80);
+    digitalWrite(2, LOW);
+    delay(120);
+  }
 }
 
 void setSharedInputs(float roll, float pitch, float yaw, uint16_t throttle, bool connected) {
@@ -515,7 +546,18 @@ void setup() {
 
   setupWiFi();
 
-  // Pin wireless control link to Core 0; Arduino loop() runs on Core 1
+  Serial.println("Calibrating IMU...");
+  initialiseIMU(2000);
+  Serial.println("Calibrating BME280...");
+  initialiseBaro();
+  blackbox.begin();
+
+  if (!ENABLE_ESC_CALIBRATION && ENABLE_STARTUP_MOTOR_TEST) {
+    startupMotorTest();
+  }
+  ledStartupDoubleBlink();
+
+  // Pin wireless control link to Core 0 after startup blink; Arduino loop() runs on Core 1
   xTaskCreatePinnedToCore(
       wifiControlTask,
       "WiFiControlTask",
@@ -525,11 +567,6 @@ void setup() {
       NULL,
       0);
 
-  Serial.println("Calibrating IMU...");
-  initialiseIMU(2000);
-  Serial.println("Calibrating BME280...");
-  initialiseBaro();
-  blackbox.begin();
   Serial.printf("Wi-Fi link on Core 0 | IMU + BME280 + %s PID + 250Hz 12-bit ESC PWM on Core %d\n",
                 ANGLE_MODE ? "Angle" : "Acro",
                 xPortGetCoreID());
@@ -651,7 +688,7 @@ void loop() {
 
   blackbox.handleSerial(linkConnected && (input_thrust >= 1010.0f));
 
-  if (currentMillis - lastPrintTime >= 100) {
+  if ((currentMillis - lastPrintTime >= 100)&& SerialDebug) {
     lastPrintTime = currentMillis;
     Serial.printf(
         "Alt: %5.2fm Vel: %5.2fm/s | Ang(R/P): %6.2f %6.2f | Rate(R/P/Y): %6.2f %6.2f %6.2f | PID(R/P/Y): %6.2f %6.2f %6.2f | PWM(12b): %4u %4u %4u %4u | WiFi[%s] Thr:%4.0fus\n",

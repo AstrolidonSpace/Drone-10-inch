@@ -1,0 +1,18 @@
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:2
+load:0x3fff0030,len:1184
+load:0x40078000,len:13232
+load:0x40080400,len:3028
+entry 0x400805e4
+AP IP address: 192.168.43.42
+Calibrating IMU...
+Calibrating BME280...
+BME280 ready at 0x76 | Baseline: -19.63 m
+[BLACKBOX] LittleFS ready (20480 / 1441792 bytes used)
+[BLACKBOX] Serial cmds: [b] status, [l] toggle log, [d] dump CSV, [c] clear
+Wi-Fi link on Core 0 | IMU + BME280 + Angle PID + 250Hz 12-bit ESC PWM on Core 1
+[BLACKBOX] Log cleared

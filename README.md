@@ -1,6 +1,6 @@
 # Drone Step-by-Step (ESP32 + PlatformIO)
 
-- **Core 0 (`wifiControlTask`)**: Runs `processUdpData()`, disconnection failsafe (`800 ms`), and status LED (`GPIO 2`) unrestricted by flight logic.
+- **Core 0 (`wifiControlTask`)**: Runs `processUdpData()`, disconnection failsafe (`800 ms`), status LED (`GPIO 2`), and a minimal non-blocking `WebServer` (`http://192.168.43.42/`) for live Angle PID tuning, Start/Stop logging, and CSV download without blocking Core 1.
   - **SSID**: `ESP-DRONE_F09E9E21DB55` | **Password**: `12345678` | **AP IP**: `192.168.43.42` | **UDP Port**: `2390`
 - **Core 1 (`loop()`)**:
   - Reads `Input_Roll`, `Input_Pitch`, `Input_Yaw`, `thrust`, and `linkConnected` thread-safely via `getControlInputs(...)`.

@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <WebServer.h>
 #include <math.h>
 #include <string.h>
 #include "esp32-hal-ledc.h"
@@ -24,6 +25,10 @@ portMUX_TYPE inputMux = portMUX_INITIALIZER_UNLOCKED;
 float sharedRoll = 0, sharedPitch = 0, sharedYaw = 0;
 uint16_t sharedThrust = 0;
 bool sharedConnected = false;
+
+// Shared Angle PID gains (written by Core 0 WebServer, read by Core 1 loop)
+portMUX_TYPE pidMux = portMUX_INITIALIZER_UNLOCKED;
+WebServer server(80);
 
 // I2C pins
 const uint8_t I2C_SDA_PIN = 21;
@@ -48,7 +53,7 @@ const uint16_t ESC_MAX_DUTY = 2048; // round(2000 / 4000 * 4095)
 const bool ENABLE_ESC_CALIBRATION = false;
 
 // Toggle startup motor spin confirmation (FL -> BL -> BR -> FR)
-const bool ENABLE_STARTUP_MOTOR_TEST = true;
+const bool ENABLE_STARTUP_MOTOR_TEST = false;
 const float STARTUP_TEST_PULSE_US = 1120.0f;
 
 // Flight mode: true = Angle (self-leveling) mode, false = Acro (rate) mode
@@ -103,9 +108,12 @@ float VerticalVelocityKalman = 0.0f; // Estimated vertical velocity [cm/s]
 float P_alt[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
 
 // Outer PID (Angle mode) variables — F450 + A2212 1000kV + 10" plastic props
-float P_AngleRoll = 2.00, P_AnglePitch = 2.00;
+float P_AngleRoll = 1.50, P_AnglePitch = 1.50;
 float I_AngleRoll = 0.00, I_AnglePitch = 0.00;
-float D_AngleRoll = 0.00, D_AnglePitch = 0.00;
+float D_AngleRoll = 0.007, D_AnglePitch = 0.007;
+float sharedP_AngleRoll = 1.50, sharedP_AnglePitch = 1.50;
+float sharedI_AngleRoll = 0.00, sharedI_AnglePitch = 0.00;
+float sharedD_AngleRoll = 0.007, sharedD_AnglePitch = 0.007;
 float I_Anglemax = 400.0, I_Anglemin = -400.0;
 float PEAR = 0, PEAP = 0;
 float PIAR = 0, PIAP = 0;
@@ -515,10 +523,150 @@ void reset_pid() {
   PEAR = PEAP = PIAR = PIAP = 0;
 }
 
-// Core 0 task: handles wireless UDP control link unrestricted by Core 1 flight logic
+const char tuner_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Drone Angle PID &amp; Logger</title>
+<style>
+body{font-family:sans-serif;max-width:420px;margin:16px auto;padding:0 12px}
+table{width:100%;border-collapse:collapse;margin-bottom:10px}
+td,th{padding:4px;text-align:left}
+input{width:80px;padding:4px}
+button,a.btn{padding:8px 12px;margin:4px 4px 4px 0;display:inline-block;text-decoration:none;border:1px solid #444;background:#eee;color:#000;cursor:pointer}
+</style>
+</head>
+<body>
+<h3>Angle PID Tuner</h3>
+<form onsubmit="savePid(event)">
+<table>
+<tr><th>Axis</th><th>P</th><th>I</th><th>D</th></tr>
+<tr><td>Roll</td><td><input id="pr" type="number" step="0.001" min="0"></td><td><input id="ir" type="number" step="0.001" min="0"></td><td><input id="dr" type="number" step="0.001" min="0"></td></tr>
+<tr><td>Pitch</td><td><input id="pp" type="number" step="0.001" min="0"></td><td><input id="ip" type="number" step="0.001" min="0"></td><td><input id="dp" type="number" step="0.001" min="0"></td></tr>
+</table>
+<button type="submit">Update Angle PID</button>
+<button type="button" onclick="syncPitch()">Copy Roll to Pitch</button>
+</form>
+<div id="pidMsg"></div>
+<hr>
+<h3>Blackbox Logging</h3>
+<button type="button" onclick="setLog('start')">Start Log</button>
+<button type="button" onclick="setLog('stop')">Stop Log</button>
+<button type="button" onclick="loadStatus()">Refresh</button>
+<a class="btn" href="/csv" download="blackbox.csv">Download CSV</a>
+<div id="logMsg"></div>
+<script>
+function loadStatus(){
+  fetch('/status').then(r=>r.json()).then(d=>{
+    pr.value=d.pr; ir.value=d.ir; dr.value=d.dr;
+    pp.value=d.pp; ip.value=d.ip; dp.value=d.dp;
+    logMsg.textContent='Recording: '+(d.rec?'ON':'OFF')+' | RAM: '+d.ram+' | Flash: '+d.flash+' frames';
+  });
+}
+function syncPitch(){ pp.value=pr.value; ip.value=ir.value; dp.value=dr.value; }
+function savePid(e){
+  e.preventDefault();
+  var q='pr='+pr.value+'&ir='+ir.value+'&dr='+dr.value+'&pp='+pp.value+'&ip='+ip.value+'&dp='+dp.value;
+  fetch('/set?'+q).then(r=>r.text()).then(t=>{ pidMsg.textContent=t; });
+}
+function setLog(c){
+  fetch('/log?cmd='+c).then(()=>{ setTimeout(loadStatus, 120); });
+}
+loadStatus();
+</script>
+</body>
+</html>
+)rawliteral";
+
+void getAnglePidGains(float &pr, float &ir, float &dr, float &pp, float &ip, float &dp) {
+  portENTER_CRITICAL(&pidMux);
+  pr = sharedP_AngleRoll;
+  ir = sharedI_AngleRoll;
+  dr = sharedD_AngleRoll;
+  pp = sharedP_AnglePitch;
+  ip = sharedI_AnglePitch;
+  dp = sharedD_AnglePitch;
+  portEXIT_CRITICAL(&pidMux);
+}
+
+void sendStatusJson() {
+  float pr, ir, dr, pp, ip, dp;
+  getAnglePidGains(pr, ir, dr, pp, ip, dp);
+
+  char json[192];
+  snprintf(json, sizeof(json),
+           "{\"pr\":%.3f,\"ir\":%.3f,\"dr\":%.3f,\"pp\":%.3f,\"ip\":%.3f,\"dp\":%.3f,"
+           "\"rec\":%s,\"ram\":%u,\"flash\":%u}",
+           pr, ir, dr, pp, ip, dp,
+           blackbox.isRecording() ? "true" : "false",
+           static_cast<unsigned>(blackbox.getRamFrames()),
+           static_cast<unsigned>(blackbox.getFlashFrames()));
+  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  server.send(200, "application/json", json);
+}
+
+void webCsvChunkWriter(const char* chunk, void* /*ctx*/) {
+  server.sendContent(chunk);
+}
+
+void setupWebServer() {
+  server.on("/", HTTP_GET, []() {
+    server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    server.send_P(200, "text/html", tuner_html);
+  });
+
+  server.on("/status", HTTP_GET, sendStatusJson);
+
+  server.on("/set", HTTP_GET, []() {
+    portENTER_CRITICAL(&pidMux);
+    if (server.hasArg("pr")) sharedP_AngleRoll = max(0.0f, server.arg("pr").toFloat());
+    if (server.hasArg("ir")) sharedI_AngleRoll = max(0.0f, server.arg("ir").toFloat());
+    if (server.hasArg("dr")) sharedD_AngleRoll = max(0.0f, server.arg("dr").toFloat());
+    if (server.hasArg("pp")) sharedP_AnglePitch = max(0.0f, server.arg("pp").toFloat());
+    if (server.hasArg("ip")) sharedI_AnglePitch = max(0.0f, server.arg("ip").toFloat());
+    if (server.hasArg("dp")) sharedD_AnglePitch = max(0.0f, server.arg("dp").toFloat());
+    portEXIT_CRITICAL(&pidMux);
+    server.send(200, "text/plain", "Angle PID Updated");
+  });
+
+  server.on("/log", HTTP_GET, []() {
+    if (server.hasArg("cmd")) {
+      String cmd = server.arg("cmd");
+      if (cmd == "start") {
+        blackbox.setManualRecording(true);
+      } else if (cmd == "stop") {
+        blackbox.setManualRecording(false);
+      }
+    }
+    sendStatusJson();
+  });
+
+  server.on("/csv", HTTP_GET, []() {
+    if (blackbox.isRecording() || blackbox.getRamFrames() > 0) {
+      server.send(409, "text/plain", "Stop logging and disarm before downloading CSV");
+      return;
+    }
+    if (blackbox.getFlashFrames() == 0) {
+      server.send(404, "text/plain", "No saved blackbox log");
+      return;
+    }
+    server.sendHeader("Content-Disposition", "attachment; filename=\"blackbox.csv\"");
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/csv", "");
+    blackbox.streamCsv(webCsvChunkWriter, nullptr);
+    server.sendContent("");
+  });
+
+  server.begin();
+  Serial.println("Web PID Tuner ready at http://192.168.43.42/");
+}
+
+// Core 0 task: handles wireless UDP control link and non-blocking WebServer
 void wifiControlTask(void *parameter) {
   for (;;) {
     processUdpData();
+    server.handleClient();
 
     if (millis() - lastPacketTime > disconnectionTimeout) {
       setSharedInputs(0, 0, 0, 0, false);
@@ -556,12 +704,13 @@ void setup() {
     startupMotorTest();
   }
   ledStartupDoubleBlink();
+  setupWebServer();
 
-  // Pin wireless control link to Core 0 after startup blink; Arduino loop() runs on Core 1
+  // Pin wireless control link + non-blocking WebServer to Core 0; Arduino loop() runs on Core 1
   xTaskCreatePinnedToCore(
       wifiControlTask,
       "WiFiControlTask",
-      4096,
+      6144,
       NULL,
       1,
       NULL,
@@ -584,6 +733,8 @@ void loop() {
 
   if (currentMicros - LoopTimer >= LOOP_INTERVAL_US) {
     LoopTimer = currentMicros;
+
+    getAnglePidGains(P_AngleRoll, I_AngleRoll, D_AngleRoll, P_AnglePitch, I_AnglePitch, D_AnglePitch);
 
     gyro_signals();
     RateRoll -= RateCalibrationRoll;

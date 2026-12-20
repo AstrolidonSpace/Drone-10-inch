@@ -11,6 +11,15 @@ struct __attribute__((packed)) BlackboxFileHeader {
   uint16_t reserved;
 };
 
+const char kCsvHeader[] =
+    "time_ms,ang_roll,ang_pitch,rate_roll,rate_pitch,rate_yaw,"
+    "set_roll,set_pitch,set_yaw,pid_roll,pid_pitch,pid_yaw,"
+    "alt_m,vel_ms,thrust_us,m1,m2,m3,m4,flags\n";
+
+void serialChunkWriter(const char* chunk, void* /*ctx*/) {
+  Serial.print(chunk);
+}
+
 }  // namespace
 
 bool BlackboxLogger::begin() {
@@ -20,11 +29,31 @@ bool BlackboxLogger::begin() {
     return false;
   }
 
-  Serial.printf("[BLACKBOX] LittleFS ready (%u / %u bytes used)\n",
+  refreshFlashFrameCount();
+  Serial.printf("[BLACKBOX] LittleFS ready (%u / %u bytes used, %u saved frames)\n",
                 static_cast<unsigned>(LittleFS.usedBytes()),
-                static_cast<unsigned>(LittleFS.totalBytes()));
+                static_cast<unsigned>(LittleFS.totalBytes()),
+                static_cast<unsigned>(flashFrames_));
   Serial.println("[BLACKBOX] Serial cmds: [b] status, [l] toggle log, [d] dump CSV, [c] clear");
   return true;
+}
+
+void BlackboxLogger::refreshFlashFrameCount() {
+  flashFrames_ = 0;
+  if (!fsReady_ || !LittleFS.exists(kLogFilePath)) {
+    return;
+  }
+
+  File file = LittleFS.open(kLogFilePath, FILE_READ);
+  if (!file) {
+    return;
+  }
+
+  const size_t fileBytes = file.size();
+  if (fileBytes >= sizeof(BlackboxFileHeader)) {
+    flashFrames_ = (fileBytes - sizeof(BlackboxFileHeader)) / sizeof(BlackboxFrame);
+  }
+  file.close();
 }
 
 int16_t BlackboxLogger::clampScale(float value, float scale) {
@@ -42,9 +71,36 @@ void BlackboxLogger::pushFrame(const BlackboxFrame& frame) {
   buffer_[head_] = frame;
   head_ = (head_ + 1) % kBufferCapacity;
   if (count_ < kBufferCapacity) {
-    count_++;
+    count_ = count_ + 1;
   }
   totalLogged_++;
+}
+
+void BlackboxLogger::formatCsvRow(const BlackboxFrame& frame, char* out, size_t outSize) {
+  snprintf(
+      out,
+      outSize,
+      "%lu,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.2f,%.2f,%u,%u,%u,%u,%u,%u\n",
+      static_cast<unsigned long>(frame.timestampMs),
+      frame.angRoll_x100 / 100.0f,
+      frame.angPitch_x100 / 100.0f,
+      frame.rateRoll_x10 / 10.0f,
+      frame.ratePitch_x10 / 10.0f,
+      frame.rateYaw_x10 / 10.0f,
+      frame.setRoll_x10 / 10.0f,
+      frame.setPitch_x10 / 10.0f,
+      frame.setYaw_x10 / 10.0f,
+      frame.pidRoll_x10 / 10.0f,
+      frame.pidPitch_x10 / 10.0f,
+      frame.pidYaw_x10 / 10.0f,
+      frame.altCm / 100.0f,
+      frame.velCmS / 100.0f,
+      frame.thrustUs,
+      frame.m1,
+      frame.m2,
+      frame.m3,
+      frame.m4,
+      frame.flags);
 }
 
 void BlackboxLogger::update(bool armed,
@@ -69,21 +125,23 @@ void BlackboxLogger::update(bool armed,
                             bool linkConnected,
                             bool angleMode,
                             bool bmeReady) {
-  const bool prevRecording = isRecording();
+  const bool nowRecording = armed || manualRecording_;
   armedRecording_ = armed;
-  const bool nowRecording = isRecording();
 
-  if (!prevRecording && nowRecording) {
+  if (!wasRecording_ && nowRecording) {
     head_ = 0;
     count_ = 0;
     dividerCounter_ = 0;
     totalLogged_ = 0;
   }
 
-  if (prevRecording && !nowRecording) {
+  if (wasRecording_ && !nowRecording) {
     flushToFlash();
+    wasRecording_ = nowRecording;
     return;
   }
+
+  wasRecording_ = nowRecording;
 
   if (!nowRecording) {
     return;
@@ -136,16 +194,17 @@ bool BlackboxLogger::flushToFlash() {
   BlackboxFileHeader header{kMagic, sizeof(BlackboxFrame), 0};
   file.write(reinterpret_cast<const uint8_t*>(&header), sizeof(header));
 
-  const size_t start = (count_ == kBufferCapacity) ? head_ : 0;
-  for (size_t i = 0; i < count_; i++) {
+  const size_t savedFrames = count_;
+  const size_t start = (savedFrames == kBufferCapacity) ? head_ : 0;
+  for (size_t i = 0; i < savedFrames; i++) {
     const size_t idx = (start + i) % kBufferCapacity;
     file.write(reinterpret_cast<const uint8_t*>(&buffer_[idx]), sizeof(BlackboxFrame));
   }
 
-  const size_t savedFrames = count_;
   file.close();
   count_ = 0;
   head_ = 0;
+  flashFrames_ = savedFrames;
 
   Serial.printf("[BLACKBOX] Saved %u frames (%u total captured) to %s\n",
                 static_cast<unsigned>(savedFrames),
@@ -155,88 +214,65 @@ bool BlackboxLogger::flushToFlash() {
 }
 
 void BlackboxLogger::printStatus() const {
-  size_t fileBytes = 0;
-  size_t fileFrames = 0;
-  if (fsReady_ && LittleFS.exists(kLogFilePath)) {
-    File file = LittleFS.open(kLogFilePath, FILE_READ);
-    if (file) {
-      fileBytes = file.size();
-      if (fileBytes >= sizeof(BlackboxFileHeader)) {
-        fileFrames = (fileBytes - sizeof(BlackboxFileHeader)) / sizeof(BlackboxFrame);
-      }
-      file.close();
-    }
-  }
-
   Serial.printf(
-      "[BLACKBOX] Recording:%s (armed=%s manual=%s) | RAM:%u/%u frames | Flash:%u frames (%u B)\n",
+      "[BLACKBOX] Recording:%s (armed=%s manual=%s) | RAM:%u/%u frames | Flash:%u frames\n",
       isRecording() ? "ON" : "OFF",
       armedRecording_ ? "Y" : "N",
       manualRecording_ ? "Y" : "N",
       static_cast<unsigned>(count_),
       static_cast<unsigned>(kBufferCapacity),
-      static_cast<unsigned>(fileFrames),
-      static_cast<unsigned>(fileBytes));
+      static_cast<unsigned>(flashFrames_));
 }
 
-void BlackboxLogger::dumpCsv() const {
+bool BlackboxLogger::streamCsv(void (*writeFn)(const char* chunk, void* ctx), void* ctx) {
   if (!fsReady_ || !LittleFS.exists(kLogFilePath)) {
-    Serial.println("[BLACKBOX] No saved log file found");
-    return;
+    return false;
   }
 
   File file = LittleFS.open(kLogFilePath, FILE_READ);
   if (!file) {
-    Serial.println("[BLACKBOX] Failed to open log file");
-    return;
+    return false;
   }
 
   BlackboxFileHeader header{};
   if (file.read(reinterpret_cast<uint8_t*>(&header), sizeof(header)) != sizeof(header) ||
       header.magic != kMagic ||
       header.frameSize != sizeof(BlackboxFrame)) {
-    Serial.println("[BLACKBOX] Invalid or incompatible log header");
     file.close();
+    return false;
+  }
+
+  writeFn(kCsvHeader, ctx);
+
+  BlackboxFrame frame{};
+  char line[192];
+  while (file.read(reinterpret_cast<uint8_t*>(&frame), sizeof(frame)) == sizeof(frame)) {
+    formatCsvRow(frame, line, sizeof(line));
+    writeFn(line, ctx);
+  }
+
+  file.close();
+  return true;
+}
+
+void BlackboxLogger::dumpCsv() {
+  if (!fsReady_ || !LittleFS.exists(kLogFilePath)) {
+    Serial.println("[BLACKBOX] No saved log file found");
     return;
   }
 
   Serial.println("--- BLACKBOX CSV BEGIN ---");
-  Serial.println("time_ms,ang_roll,ang_pitch,rate_roll,rate_pitch,rate_yaw,set_roll,set_pitch,set_yaw,pid_roll,pid_pitch,pid_yaw,alt_m,vel_ms,thrust_us,m1,m2,m3,m4,flags");
-
-  BlackboxFrame frame{};
-  while (file.read(reinterpret_cast<uint8_t*>(&frame), sizeof(frame)) == sizeof(frame)) {
-    Serial.printf(
-        "%lu,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.2f,%.2f,%u,%u,%u,%u,%u,%u\n",
-        static_cast<unsigned long>(frame.timestampMs),
-        frame.angRoll_x100 / 100.0f,
-        frame.angPitch_x100 / 100.0f,
-        frame.rateRoll_x10 / 10.0f,
-        frame.ratePitch_x10 / 10.0f,
-        frame.rateYaw_x10 / 10.0f,
-        frame.setRoll_x10 / 10.0f,
-        frame.setPitch_x10 / 10.0f,
-        frame.setYaw_x10 / 10.0f,
-        frame.pidRoll_x10 / 10.0f,
-        frame.pidPitch_x10 / 10.0f,
-        frame.pidYaw_x10 / 10.0f,
-        frame.altCm / 100.0f,
-        frame.velCmS / 100.0f,
-        frame.thrustUs,
-        frame.m1,
-        frame.m2,
-        frame.m3,
-        frame.m4,
-        frame.flags);
+  if (!streamCsv(serialChunkWriter, nullptr)) {
+    Serial.println("[BLACKBOX] Failed to read or invalid log header");
   }
-
   Serial.println("--- BLACKBOX CSV END ---");
-  file.close();
 }
 
 void BlackboxLogger::clearLog() {
   head_ = 0;
   count_ = 0;
   totalLogged_ = 0;
+  flashFrames_ = 0;
   if (fsReady_ && LittleFS.exists(kLogFilePath)) {
     LittleFS.remove(kLogFilePath);
   }
@@ -268,7 +304,7 @@ void BlackboxLogger::handleSerial(bool armed) {
         if (armed) {
           Serial.println("[BLACKBOX] Disarm motors before dumping CSV");
         } else {
-          if (count_ > 0) {
+          if (count_ > 0 && !isRecording()) {
             flushToFlash();
           }
           dumpCsv();

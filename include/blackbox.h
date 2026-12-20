@@ -31,8 +31,8 @@ struct __attribute__((packed)) BlackboxFrame {
 /**
  * @brief Non-blocking RAM ring-buffer Blackbox logger backed by ESP32 LittleFS.
  *
- * Buffers frames in RAM while armed (zero Flash stalls in the 250 Hz loop)
- * and flushes them to /blackbox.bin on disarm or manual stop.
+ * Buffers frames in RAM while armed or manually started (zero Flash stalls in
+ * the 250 Hz loop) and flushes them to /blackbox.bin on stop/disarm.
  */
 class BlackboxLogger {
  public:
@@ -66,11 +66,19 @@ class BlackboxLogger {
 
   void handleSerial(bool armed);
   void printStatus() const;
-  void dumpCsv() const;
+  void dumpCsv();
   void clearLog();
   bool flushToFlash();
 
+  // Thread-safe helpers for Core 0 WebServer
+  void setManualRecording(bool enabled) { manualRecording_ = enabled; }
+  bool isManualRecording() const { return manualRecording_; }
+  bool isArmedRecording() const { return armedRecording_; }
   bool isRecording() const { return armedRecording_ || manualRecording_; }
+  size_t getRamFrames() const { return count_; }
+  size_t getFlashFrames() const { return flashFrames_; }
+
+  bool streamCsv(void (*writeFn)(const char* chunk, void* ctx), void* ctx);
 
  private:
   static constexpr const char* kLogFilePath = "/blackbox.bin";
@@ -78,14 +86,18 @@ class BlackboxLogger {
 
   BlackboxFrame buffer_[kBufferCapacity] = {};
   size_t head_ = 0;
-  size_t count_ = 0;
+  volatile size_t count_ = 0;
+  volatile size_t flashFrames_ = 0;
   uint8_t dividerCounter_ = 0;
   uint32_t totalLogged_ = 0;
 
   bool fsReady_ = false;
-  bool armedRecording_ = false;
-  bool manualRecording_ = false;
+  volatile bool armedRecording_ = false;
+  volatile bool manualRecording_ = false;
+  bool wasRecording_ = false;
 
   void pushFrame(const BlackboxFrame& frame);
+  void refreshFlashFrameCount();
   static int16_t clampScale(float value, float scale);
+  static void formatCsvRow(const BlackboxFrame& frame, char* out, size_t outSize);
 };

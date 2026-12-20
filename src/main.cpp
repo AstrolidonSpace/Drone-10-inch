@@ -33,7 +33,7 @@ WebServer server(80);
 // I2C pins
 const uint8_t I2C_SDA_PIN = 21;
 const uint8_t I2C_SCL_PIN = 22;
-const bool SerialDebug = false; // Set to true to enable serial debug output
+const bool SerialDebug = true; // Set to true to enable serial debug output
 
 // SimonK BLDC ESC PWM settings: 250 Hz (4000 us period), 12-bit (0..4095)
 const uint8_t M1_PIN = 14; // Front Left
@@ -110,10 +110,10 @@ float P_alt[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
 // Outer PID (Angle mode) variables — F450 + A2212 1000kV + 10" plastic props
 float P_AngleRoll = 1.50, P_AnglePitch = 1.50;
 float I_AngleRoll = 0.00, I_AnglePitch = 0.00;
-float D_AngleRoll = 0.007, D_AnglePitch = 0.007;
+float D_AngleRoll = 0.00, D_AnglePitch = 0.00;
 float sharedP_AngleRoll = 1.50, sharedP_AnglePitch = 1.50;
 float sharedI_AngleRoll = 0.00, sharedI_AnglePitch = 0.00;
-float sharedD_AngleRoll = 0.007, sharedD_AnglePitch = 0.007;
+float sharedD_AngleRoll = 0.00, sharedD_AnglePitch = 0.00;
 float I_Anglemax = 400.0, I_Anglemin = -400.0;
 float PEAR = 0, PEAP = 0;
 float PIAR = 0, PIAP = 0;
@@ -802,10 +802,10 @@ void loop() {
         pid_equation(ERY, P_RateYaw, I_RateYaw, D_RateYaw, I_Ratemin, I_Ratemax, &PERY, &PIRY, &OYaw);
 
         if (input_thrust >= 1010.0f) {
-          M1 = pulseUsToDuty(input_thrust + OPitch - ORoll - OYaw);
-          M2 = pulseUsToDuty(input_thrust - OPitch - ORoll + OYaw);
-          M3 = pulseUsToDuty(input_thrust - OPitch + ORoll - OYaw);
-          M4 = pulseUsToDuty(input_thrust + OPitch + ORoll + OYaw);
+          M1 = pulseUsToDuty(input_thrust + OPitch + ORoll - OYaw);
+          M2 = pulseUsToDuty(input_thrust - OPitch + ORoll + OYaw);
+          M3 = pulseUsToDuty(input_thrust - OPitch - ORoll - OYaw);
+          M4 = pulseUsToDuty(input_thrust + OPitch - ORoll + OYaw);
         }
       }
     }

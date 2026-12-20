@@ -802,10 +802,10 @@ void loop() {
         pid_equation(ERY, P_RateYaw, I_RateYaw, D_RateYaw, I_Ratemin, I_Ratemax, &PERY, &PIRY, &OYaw);
 
         if (input_thrust >= 1010.0f) {
-          M1 = pulseUsToDuty(input_thrust + OPitch + ORoll - OYaw);
-          M2 = pulseUsToDuty(input_thrust - OPitch + ORoll + OYaw);
-          M3 = pulseUsToDuty(input_thrust - OPitch - ORoll - OYaw);
-          M4 = pulseUsToDuty(input_thrust + OPitch - ORoll + OYaw);
+          M1 = pulseUsToDuty(input_thrust - OPitch + ORoll - OYaw);
+          M2 = pulseUsToDuty(input_thrust + OPitch + ORoll + OYaw);
+          M3 = pulseUsToDuty(input_thrust + OPitch - ORoll - OYaw);
+          M4 = pulseUsToDuty(input_thrust - OPitch - ORoll + OYaw);
         }
       }
     }

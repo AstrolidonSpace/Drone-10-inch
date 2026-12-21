@@ -107,26 +107,28 @@ float AltitudeKalman = 0.0f;         // Estimated relative altitude [cm]
 float VerticalVelocityKalman = 0.0f; // Estimated vertical velocity [cm/s]
 float P_alt[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
 
-// Outer PID (Angle mode) variables — F450 + A2212 1000kV + 10" plastic props
-float P_AngleRoll = 1.50, P_AnglePitch = 1.50;
+// Outer PID (Angle mode) — ArduPilot ATC_ANG_*_P baseline (range 3.0..12.0, default 4.5)
+float P_AngleRoll = 3.50, P_AnglePitch = 3.50;
 float I_AngleRoll = 0.00, I_AnglePitch = 0.00;
 float D_AngleRoll = 0.00, D_AnglePitch = 0.00;
-float sharedP_AngleRoll = 1.50, sharedP_AnglePitch = 1.50;
+float sharedP_AngleRoll = 3.50, sharedP_AnglePitch = 3.50;
 float sharedI_AngleRoll = 0.00, sharedI_AnglePitch = 0.00;
 float sharedD_AngleRoll = 0.00, sharedD_AnglePitch = 0.00;
 float I_Anglemax = 400.0, I_Anglemin = -400.0;
 float PEAR = 0, PEAP = 0;
 float PIAR = 0, PIAP = 0;
+float PDAR = 0, PDAP = 0;
 float EAR = 0, EAP = 0;
 
-// Inner PID (Rate) variables — F450 + A2212 1000kV + 10" plastic props (output in us)
-float P_RateRoll = 0.60, P_RatePitch = 0.60, P_RateYaw = 2.00;
-float I_RateRoll = 2.50, I_RatePitch = 2.50, I_RateYaw = 8.00;
+// Inner PID (Rate) — converted from ArduPilot 10-inch F450 baseline (rad/s -> deg/s, normalized -> us)
+float P_RateRoll = 0.85, P_RatePitch = 0.85, P_RateYaw = 1.75;
+float I_RateRoll = 0.90, I_RatePitch = 0.90, I_RateYaw = 0.35;
 float D_RateRoll = 0.025, D_RatePitch = 0.025, D_RateYaw = 0.00;
 float I_Ratemax = 150.0, I_Ratemin = -150.0;
 float V_max = 400.0, V_min = -400.0;
 float PERR = 0, PERP = 0, PERY = 0;
 float PIRR = 0, PIRP = 0, PIRY = 0;
+float PDRR = 0, PDRP = 0, PDRY = 0;
 float ERR = 0, ERP = 0, ERY = 0;
 float ORoll = 0, OPitch = 0, OYaw = 0;
 
@@ -508,19 +510,22 @@ void kalman_2d(float accZInertialCmS2, float baroAltitudeCm) {
   P_alt[1][1] = p11 - k1 * p01;
 }
 
-void pid_equation(float Error, float P, float I, float D, float I_min, float I_max, float *PrevError, float *PrevItem, float *Output) {
+void pid_equation(float Error, float P, float I, float D, float I_min, float I_max, float *PrevError, float *PrevItem, float *PrevDterm, float *Output) {
   float Pterm = P * Error;
   *PrevItem += I * (Error + *PrevError) * DT / 2;
   *PrevItem = constrain(*PrevItem, I_min, I_max);
-  float Dterm = D * (Error - *PrevError) / DT;
-  *Output = Pterm + *PrevItem + Dterm;
+  float rawDterm = D * (Error - *PrevError) / DT;
+  // ArduPilot 20 Hz D-term low-pass filter for 10-inch props (ATC_RAT_*_FLTD = 20 Hz)
+  const float dFilterAlpha = 0.3345f; // (2*pi*20*0.004) / (1 + 2*pi*20*0.004)
+  *PrevDterm = *PrevDterm + dFilterAlpha * (rawDterm - *PrevDterm);
+  *Output = Pterm + *PrevItem + *PrevDterm;
   *Output = constrain(*Output, V_min, V_max);
   *PrevError = Error;
 }
 
 void reset_pid() {
-  PERR = PERP = PERY = PIRR = PIRP = PIRY = 0;
-  PEAR = PEAP = PIAR = PIAP = 0;
+  PERR = PERP = PERY = PIRR = PIRP = PIRY = PDRR = PDRP = PDRY = 0;
+  PEAR = PEAP = PIAR = PIAP = PDAR = PDAP = 0;
 }
 
 const char tuner_html[] PROGMEM = R"rawliteral(
@@ -785,8 +790,8 @@ void loop() {
       } else {
         if (ANGLE_MODE) {
           // Outer Angle PID: desired angles (Input_Roll/Pitch) -> target rates (EAR/EAP)
-          pid_equation(Input_Roll - KalmanAngleRoll, P_AngleRoll, I_AngleRoll, D_AngleRoll, I_Anglemin, I_Anglemax, &PEAR, &PIAR, &EAR);
-          pid_equation(Input_Pitch - KalmanAnglePitch, P_AnglePitch, I_AnglePitch, D_AnglePitch, I_Anglemin, I_Anglemax, &PEAP, &PIAP, &EAP);
+          pid_equation(Input_Roll - KalmanAngleRoll, P_AngleRoll, I_AngleRoll, D_AngleRoll, I_Anglemin, I_Anglemax, &PEAR, &PIAR, &PDAR, &EAR);
+          pid_equation(Input_Pitch - KalmanAnglePitch, P_AnglePitch, I_AnglePitch, D_AnglePitch, I_Anglemin, I_Anglemax, &PEAP, &PIAP, &PDAP, &EAP);
 
           ERR = EAR - RateRoll;
           ERP = EAP - RatePitch;
@@ -797,9 +802,9 @@ void loop() {
         }
         ERY = Input_Yaw - RateYaw;
 
-        pid_equation(ERR, P_RateRoll, I_RateRoll, D_RateRoll, I_Ratemin, I_Ratemax, &PERR, &PIRR, &ORoll);
-        pid_equation(ERP, P_RatePitch, I_RatePitch, D_RatePitch, I_Ratemin, I_Ratemax, &PERP, &PIRP, &OPitch);
-        pid_equation(ERY, P_RateYaw, I_RateYaw, D_RateYaw, I_Ratemin, I_Ratemax, &PERY, &PIRY, &OYaw);
+        pid_equation(ERR, P_RateRoll, I_RateRoll, D_RateRoll, I_Ratemin, I_Ratemax, &PERR, &PIRR, &PDRR, &ORoll);
+        pid_equation(ERP, P_RatePitch, I_RatePitch, D_RatePitch, I_Ratemin, I_Ratemax, &PERP, &PIRP, &PDRP, &OPitch);
+        pid_equation(ERY, P_RateYaw, I_RateYaw, D_RateYaw, I_Ratemin, I_Ratemax, &PERY, &PIRY, &PDRY, &OYaw);
 
         if (input_thrust >= 1010.0f) {
           M1 = pulseUsToDuty(input_thrust - OPitch + ORoll - OYaw);

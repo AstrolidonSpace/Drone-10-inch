@@ -36,8 +36,8 @@ struct __attribute__((packed)) BlackboxFrame {
  */
 class BlackboxLogger {
  public:
-  static constexpr size_t kBufferCapacity = 1024; // ~43 KB RAM -> ~20.5 s at 50 Hz
-  static constexpr uint8_t kLogDivider = 5;     // Log every 5th 250 Hz loop (50 Hz)
+  static constexpr size_t kBufferCapacity = 1536; // ~63 KB RAM -> ~61.4 s (>1 min) at 25 Hz
+  static constexpr uint8_t kLogDivider = 10;    // Log every 10th 250 Hz loop (25 Hz)
 
   bool begin();
 

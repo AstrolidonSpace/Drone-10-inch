@@ -18,7 +18,7 @@ const int udpPort = 2390;
 WiFiUDP udp;
 byte udpBuffer[31];
 unsigned long lastPacketTime = 0;
-const unsigned long disconnectionTimeout = 800;
+const unsigned long disconnectionTimeout = 500;
 
 // Shared control data (written by Core 0, read by Core 1)
 portMUX_TYPE inputMux = portMUX_INITIALIZER_UNLOCKED;
@@ -33,7 +33,7 @@ WebServer server(80);
 // I2C pins
 const uint8_t I2C_SDA_PIN = 21;
 const uint8_t I2C_SCL_PIN = 22;
-const bool SerialDebug = true; // Set to true to enable serial debug output
+const bool SerialDebug = false; // Set to true to enable serial debug output
 
 // SimonK BLDC ESC PWM settings: 250 Hz (4000 us period), 12-bit (0..4095)
 const uint8_t M1_PIN = 14; // Front Left
